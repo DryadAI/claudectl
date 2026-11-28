@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
 use std::time::Duration;
@@ -99,6 +99,106 @@ pub(crate) fn serve_staged_read_batch(
         outcomes.push(serve_one_staged_read(stream, policy, store));
     }
     Ok(outcomes)
+}
+
+/// Check the proposed systemd-owned read socket before serving it. The
+/// listener is inherited; this function neither binds nor trusts a path or
+/// identity supplied by a peer request. `operator_gid` must come from a
+/// protected host account lookup in a future service, not an environment
+/// variable, graph or operator-controlled file.
+pub(crate) fn validate_inherited_read_listener(
+    listener: &UnixListener,
+    coordinator_uid: u32,
+    operator_gid: u32,
+) -> Result<(), String> {
+    if coordinator_uid == 0 || unsafe { libc::geteuid() } != coordinator_uid {
+        return Err("protected coordinator identity is invalid".into());
+    }
+    if operator_gid == 0 || operator_gid == unsafe { libc::getegid() } {
+        return Err("protected coordinator socket group is invalid".into());
+    }
+    // The dedicated service must have no supplementary groups, in particular
+    // not the operator group that DAC permits to connect to this socket.
+    if unsafe { libc::getgroups(0, std::ptr::null_mut()) } != 0 {
+        return Err("protected coordinator supplementary groups are unsafe".into());
+    }
+    let root = File::open("/").map_err(|_| "protected root unavailable")?;
+    inspect_inherited_listener(
+        listener,
+        &root,
+        Path::new("run/druid-coordinator/read.sock"),
+        Path::new("/run/druid-coordinator/read.sock"),
+        0,
+        operator_gid,
+    )
+}
+
+fn inspect_inherited_listener(
+    listener: &UnixListener,
+    root: &File,
+    relative: &Path,
+    expected_path: &Path,
+    root_uid: u32,
+    operator_gid: u32,
+) -> Result<(), String> {
+    if relative.is_absolute() || !expected_path.is_absolute() {
+        return Err("protected coordinator socket path is invalid".into());
+    }
+    let names: Vec<&OsStr> = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err("protected coordinator socket path is invalid".into()),
+        })
+        .collect::<Result<_, String>>()?;
+    let (socket_name, directories) = names
+        .split_last()
+        .ok_or("protected coordinator socket path is invalid")?;
+    if *socket_name != OsStr::new("read.sock")
+        || directories.last() != Some(&OsStr::new("druid-coordinator"))
+    {
+        return Err("protected coordinator socket path is invalid".into());
+    }
+    if listener
+        .local_addr()
+        .map_err(|_| "protected coordinator listener address unavailable")?
+        .as_pathname()
+        != Some(expected_path)
+    {
+        return Err("protected coordinator listener address is invalid".into());
+    }
+    let mut accepting: c_int = 0;
+    let mut length = std::mem::size_of::<c_int>() as libc::socklen_t;
+    // SAFETY: listener owns a live socket FD, and the output points to a
+    // writable integer with the declared length.
+    let status = unsafe {
+        libc::getsockopt(
+            listener.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            (&raw mut accepting).cast(),
+            &raw mut length,
+        )
+    };
+    if status != 0 || length as usize != std::mem::size_of::<c_int>() || accepting != 1 {
+        return Err("protected coordinator listener is not accepting".into());
+    }
+    root_directory(root, root_uid)?;
+    let mut parent = root.try_clone().map_err(|_| "protected root unavailable")?;
+    for name in directories {
+        parent = required_child(&parent, name, true)?;
+        root_directory(&parent, root_uid)?;
+    }
+    let socket = std::fs::symlink_metadata(expected_path)
+        .map_err(|_| "protected coordinator socket metadata unavailable")?;
+    if !socket.file_type().is_socket()
+        || socket.uid() != root_uid
+        || socket.gid() != operator_gid
+        || socket.mode() & 0o777 != 0o660
+    {
+        return Err("protected coordinator socket ownership or mode is unsafe".into());
+    }
+    Ok(())
 }
 
 fn valid_graph_state(state: &str) -> bool {
@@ -431,6 +531,12 @@ mod tests {
                 // SAFETY: the disposable namespace harness passes a live,
                 // inherited AF_UNIX listening FD and transfers ownership.
                 let listener = unsafe { UnixListener::from_raw_fd(fd) };
+                assert!(validate_inherited_read_listener(&listener, COORDINATOR_UID, 0).is_err());
+                assert!(
+                    validate_inherited_read_listener(&listener, COORDINATOR_UID, COORDINATOR_UID)
+                        .is_err()
+                );
+                validate_inherited_read_listener(&listener, COORDINATOR_UID, 1000).unwrap();
                 let store = open_read_only(path, COORDINATOR_UID).unwrap();
                 let policy = ReadPeerPolicy::new(1000, 1000, COORDINATOR_UID).unwrap();
                 let outcomes =
@@ -623,6 +729,57 @@ mod tests {
             serve_staged_read_batch(&listener, &policy, &store, 1, Duration::from_millis(1),)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn inherited_listener_requires_protected_path_and_socket_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let parent = dir.path().join("druid-coordinator");
+        std::fs::create_dir(&parent).unwrap();
+        let socket_path = parent.join("read.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        let anchor = File::open(dir.path()).unwrap();
+        let relative = Path::new("druid-coordinator/read.sock");
+        assert!(
+            inspect_inherited_listener(&listener, &anchor, relative, &socket_path, uid, gid)
+                .is_ok()
+        );
+        assert!(
+            inspect_inherited_listener(
+                &listener,
+                &anchor,
+                relative,
+                &socket_path,
+                uid,
+                gid.wrapping_add(1)
+            )
+            .is_err()
+        );
+        assert!(
+            inspect_inherited_listener(
+                &listener,
+                &anchor,
+                relative,
+                Path::new("/wrong/read.sock"),
+                uid,
+                gid
+            )
+            .is_err()
+        );
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            inspect_inherited_listener(&listener, &anchor, relative, &socket_path, uid, gid)
+                .is_err()
+        );
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            inspect_inherited_listener(&listener, &anchor, relative, &socket_path, uid, gid)
+                .is_err()
         );
     }
 

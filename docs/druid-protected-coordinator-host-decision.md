@@ -68,11 +68,14 @@ launch, SQL, path, shell or generic graph mutation authority.
    The source-only one-request helper authenticates kernel peers, applies
    operation-specific policy, sets two-second read/write timeouts and closes
    an accepted connection after one request. A source-only inherited-listener
-   batch now accepts at most eight serial connections with bounded polling;
-   complete service lifecycle, crash/restart and denial-side-effect tests
-   still need proof. Candidate
-   service controls are `User=druid-coordinator`, `Group=druid-coordinator`,
-   no supplementary groups, `NoNewPrivileges=yes`, `ProtectSystem=strict`,
+   batch now accepts at most eight serial connections with bounded polling.
+   A staged guard checks the inherited listener's pinned path, listening
+   state, root-owned ancestors, exact root:operator 0660 mode, and the
+   dedicated coordinator's absence of supplementary groups. The actual
+   service lifecycle, crash/restart and denial-side-effect tests still need
+   proof. Candidate service controls are `User=druid-coordinator`,
+   `Group=druid-coordinator`, no supplementary groups,
+   `NoNewPrivileges=yes`, `ProtectSystem=strict`,
    `ReadWritePaths=/var/lib/druid-coordinator/coord`, `ProtectHome=yes`,
    `PrivateTmp=yes`, `RestrictAddressFamilies=AF_UNIX`,
    `IPAddressDeny=any` and an empty capability bounding set. Verify each

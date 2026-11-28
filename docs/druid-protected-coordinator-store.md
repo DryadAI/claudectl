@@ -24,6 +24,19 @@ peer beyond the batch cap, and invalid bounds. The disposable namespace probe
 also uses this helper with synthetic operator/root peers. This is not a
 running service or scheduler relocation.
 
+`validate_inherited_read_listener` now guards the proposed systemd-inherited
+read socket before a future service uses it. It requires the dedicated
+non-root coordinator UID, no supplementary groups and a distinct non-root
+operator GID. It checks that the FD is listening at the pinned
+`/run/druid-coordinator/read.sock` pathname, walks root-owned non-writable
+ancestors without following symlinks, and requires a root-owned socket in
+the operator group with exact mode 0660. The group number must be resolved
+from protected host configuration at service start; source code does not
+select a Precision GID. Unit tests reject wrong path, group and mode, and
+a writable parent. The disposable namespace proof invokes the guard with
+synthetic UIDs/GIDs. It does not install a unit, prove Precision NSS/group
+state, or resolve the same-UID ledger path-swap threat.
+
 The proposed opener requires the process effective UID to equal a non-root,
 dedicated coordinator UID. The DB path must be absolute and end in
 `coord/coord.db`. From `/`, it opens every ancestor with `openat(O_NOFOLLOW)`;
