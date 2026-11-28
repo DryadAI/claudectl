@@ -132,6 +132,11 @@ def drop_to_coordinator() -> None:
     os.setuid(COORDINATOR_UID)
 
 
+def inherit_as_fd3(listener_fd: int) -> None:
+    os.dup2(listener_fd, 3, inheritable=True)
+    drop_to_coordinator()
+
+
 def integrated_read_probe(binary: str) -> None:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         listener.bind(SOCKET_PATH)
@@ -140,14 +145,25 @@ def integrated_read_probe(binary: str) -> None:
         listener.listen(4)
         env = {
             "DRUID_PROTECTED_PROOF_MODE": "socket_server",
-            "DRUID_PROOF_LISTEN_FD": str(listener.fileno()),
+            "LISTEN_FDS": "1",
+            "LISTEN_FDNAMES": "read",
             "RUST_TEST_THREADS": "1",
         }
+        # The launcher retains its PID across exec, emulating systemd's
+        # LISTEN_PID contract without starting a host service.
+        launcher = (
+            'import os,sys;'
+            'os.environ["LISTEN_PID"]=str(os.getpid());'
+            'os.execv(sys.argv[1],sys.argv[1:])'
+        )
         server = subprocess.Popen(
-            [binary, "--exact", "coord::protected_store::tests::disposable_namespace_probe", "--nocapture"],
+            [
+                "/usr/bin/python3", "-I", "-c", launcher, binary,
+                "--exact", "coord::protected_store::tests::disposable_namespace_probe", "--nocapture",
+            ],
             env=env,
             pass_fds=(listener.fileno(),),
-            preexec_fn=drop_to_coordinator,
+            preexec_fn=lambda: inherit_as_fd3(listener.fileno()),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -163,7 +179,7 @@ def integrated_read_probe(binary: str) -> None:
                 server.kill()
                 server.communicate()
     os.unlink(SOCKET_PATH)
-    print("PASS: Rust read handler served operator status; root denied by peer policy")
+    print("PASS: fd3 activation handoff served operator status; root denied by peer policy")
 
 
 def main() -> None:

@@ -71,8 +71,13 @@ launch, SQL, path, shell or generic graph mutation authority.
    batch now accepts at most eight serial connections with bounded polling.
    A staged guard checks the inherited listener's pinned path, listening
    state, root-owned ancestors, exact root:operator 0660 mode, and the
-   dedicated coordinator's absence of supplementary groups. The actual
-   service lifecycle, crash/restart and denial-side-effect tests still need
+   dedicated coordinator's absence of supplementary groups. The source-only
+   fd3 importer also requires `LISTEN_PID` to match the current process,
+   exactly one `LISTEN_FDS` and `LISTEN_FDNAMES=read`. A reviewed socket unit
+   would need `FileDescriptorName=read`. Activation variables identify only
+   the transport; protected account lookup and the pinned listener guard
+   remain necessary. The actual service lifecycle, crash/restart and
+   denial-side-effect tests still need
    proof. Candidate service controls are `User=druid-coordinator`,
    `Group=druid-coordinator`, no supplementary groups,
    `NoNewPrivileges=yes`, `ProtectSystem=strict`,
@@ -128,6 +133,12 @@ under the proof prefix. The full isolated-profile Rust suite passed
 passed at source revision `6d14f17` before the socket probe addition. This
 is independent process/UID evidence beyond the synthetic unit
 fixtures, but **not** a complete actual-host or race proof.
+
+The later source-only activation probe passes the same real Rust handler a
+single named socket at fd3, sets `LISTEN_PID` for the actual exec PID and
+exercises the same operator/root/worker/coordinator outcomes. Unit tests
+reject malformed activation count, name and PID. This is a disposable
+systemd-protocol simulation, not a systemd unit or reboot proof.
 
 Still unproved: a hostile process sharing the coordinator UID could swap a
 path between validation and SQLite open; the dedicated account/service

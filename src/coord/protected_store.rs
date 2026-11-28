@@ -101,6 +101,44 @@ pub(crate) fn serve_staged_read_batch(
     Ok(outcomes)
 }
 
+/// Import exactly one systemd socket-activation descriptor. The activation
+/// environment only identifies the transport; it grants no path, identity or
+/// ledger authority. The caller must obtain both IDs from protected host
+/// account lookup. No socket is bound and no scheduler is started here.
+pub(crate) fn take_systemd_read_listener(
+    coordinator_uid: u32,
+    operator_gid: u32,
+) -> Result<UnixListener, String> {
+    let pid = std::env::var("LISTEN_PID").map_err(|_| "coordinator activation is invalid")?;
+    let fds = std::env::var("LISTEN_FDS").map_err(|_| "coordinator activation is invalid")?;
+    let names = std::env::var("LISTEN_FDNAMES").map_err(|_| "coordinator activation is invalid")?;
+    validate_activation_envelope(&pid, &fds, &names, std::process::id())?;
+
+    // systemd's first activation descriptor is fd 3. Check it is open before
+    // transferring ownership; the guard below still checks its socket type,
+    // listening state, pinned path and protected filesystem ownership.
+    if unsafe { libc::fcntl(3, libc::F_GETFD) } < 0 {
+        return Err("coordinator activation descriptor is unavailable".into());
+    }
+    // SAFETY: fd 3 was supplied as the sole live activation descriptor; this
+    // function takes ownership exactly once, including on a failed guard.
+    let listener = unsafe { UnixListener::from_raw_fd(3) };
+    validate_inherited_read_listener(&listener, coordinator_uid, operator_gid)?;
+    Ok(listener)
+}
+
+fn validate_activation_envelope(
+    pid: &str,
+    fds: &str,
+    names: &str,
+    current_pid: u32,
+) -> Result<(), String> {
+    if pid != current_pid.to_string() || fds != "1" || names != "read" {
+        return Err("coordinator activation is invalid".into());
+    }
+    Ok(())
+}
+
 /// Check the proposed systemd-owned read socket before serving it. The
 /// listener is inherited; this function neither binds nor trusts a path or
 /// identity supplied by a peer request. `operator_gid` must come from a
@@ -443,7 +481,6 @@ fn open_checked(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::os::fd::RawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     /// Invoked only by scripts/verify_druid_protected_namespace.sh inside an
@@ -524,13 +561,7 @@ mod tests {
             }
             "socket_server" => {
                 assert_eq!(uid, COORDINATOR_UID);
-                let fd: RawFd = std::env::var("DRUID_PROOF_LISTEN_FD")
-                    .unwrap()
-                    .parse()
-                    .unwrap();
-                // SAFETY: the disposable namespace harness passes a live,
-                // inherited AF_UNIX listening FD and transfers ownership.
-                let listener = unsafe { UnixListener::from_raw_fd(fd) };
+                let listener = take_systemd_read_listener(COORDINATOR_UID, 1000).unwrap();
                 assert!(validate_inherited_read_listener(&listener, COORDINATOR_UID, 0).is_err());
                 assert!(
                     validate_inherited_read_listener(&listener, COORDINATOR_UID, COORDINATOR_UID)
@@ -550,6 +581,30 @@ mod tests {
                 );
             }
             other => panic!("unknown disposable proof mode: {other}"),
+        }
+    }
+
+    #[test]
+    fn socket_activation_requires_one_named_fd_for_current_pid() {
+        let pid = std::process::id();
+        let current = pid.to_string();
+        assert!(validate_activation_envelope(&current, "1", "read", pid).is_ok());
+        for (candidate_pid, fds, names) in [
+            ("", "1", "read"),
+            ("0", "1", "read"),
+            ("999999999", "1", "read"),
+            ("+1", "1", "read"),
+            (&current, "0", "read"),
+            (&current, "2", "read"),
+            (&current, "01", "read"),
+            (&current, "1", ""),
+            (&current, "1", "other"),
+            (&current, "1", "read:other"),
+        ] {
+            assert!(
+                validate_activation_envelope(candidate_pid, fds, names, pid).is_err(),
+                "accepted invalid activation envelope: {candidate_pid:?} {fds:?} {names:?}"
+            );
         }
     }
 
