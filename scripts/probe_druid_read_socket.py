@@ -143,12 +143,6 @@ def integrated_read_probe(binary: str) -> None:
         os.chown(SOCKET_PATH, 0, OPERATOR_UID)
         os.chmod(SOCKET_PATH, 0o660)
         listener.listen(4)
-        env = {
-            "DRUID_PROTECTED_PROOF_MODE": "socket_server",
-            "LISTEN_FDS": "1",
-            "LISTEN_FDNAMES": "read",
-            "RUST_TEST_THREADS": "1",
-        }
         # The launcher retains its PID across exec, emulating systemd's
         # LISTEN_PID contract without starting a host service.
         launcher = (
@@ -156,17 +150,31 @@ def integrated_read_probe(binary: str) -> None:
             'os.environ["LISTEN_PID"]=str(os.getpid());'
             'os.execv(sys.argv[1],sys.argv[1:])'
         )
-        server = subprocess.Popen(
-            [
-                "/usr/bin/python3", "-I", "-c", launcher, binary,
-                "--exact", "coord::protected_store::tests::disposable_namespace_probe", "--nocapture",
-            ],
-            env=env,
-            pass_fds=(listener.fileno(),),
-            preexec_fn=lambda: inherit_as_fd3(listener.fileno()),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+
+        def start_server(mode: str, fds: str, names: str) -> subprocess.Popen:
+            return subprocess.Popen(
+                [
+                    "/usr/bin/python3", "-I", "-c", launcher, binary,
+                    "--exact", "coord::protected_store::tests::disposable_namespace_probe", "--nocapture",
+                ],
+                env={
+                    "DRUID_PROTECTED_PROOF_MODE": mode,
+                    "LISTEN_FDS": fds,
+                    "LISTEN_FDNAMES": names,
+                    "RUST_TEST_THREADS": "1",
+                },
+                pass_fds=(listener.fileno(),),
+                preexec_fn=lambda: inherit_as_fd3(listener.fileno()),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+        for fds, names in (("0", "read"), ("2", "read"), ("1", "other")):
+            rejected = start_server("socket_activation_reject", fds, names)
+            output, errors = rejected.communicate(timeout=10)
+            assert rejected.returncode == 0, (fds, names, output.decode(), errors.decode())
+
+        server = start_server("socket_server", "1", "read")
         try:
             request_as(OPERATOR_UID, b"not_found")
             request_as(WORKER_UID, b"dac_denied")
@@ -179,7 +187,7 @@ def integrated_read_probe(binary: str) -> None:
                 server.kill()
                 server.communicate()
     os.unlink(SOCKET_PATH)
-    print("PASS: fd3 activation handoff served operator status; root denied by peer policy")
+    print("PASS: invalid fd3 activation envelopes rejected; valid handoff served operator; root denied")
 
 
 def main() -> None:

@@ -136,8 +136,10 @@ fixtures, but **not** a complete actual-host or race proof.
 
 The later source-only activation probe passes the same real Rust handler a
 single named socket at fd3, sets `LISTEN_PID` for the actual exec PID and
-exercises the same operator/root/worker/coordinator outcomes. Unit tests
-reject malformed activation count, name and PID. This is a disposable
+exercises the same operator/root/worker/coordinator outcomes. Separate
+child processes reject zero/multiple descriptors and a wrong descriptor
+name before serving. Unit tests also reject malformed activation PID.
+This is a disposable
 systemd-protocol simulation, not a systemd unit or reboot proof.
 
 Still unproved: a hostile process sharing the coordinator UID could swap a

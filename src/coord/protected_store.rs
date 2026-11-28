@@ -580,6 +580,10 @@ mod tests {
                     "coordinator peer is not authorized"
                 );
             }
+            "socket_activation_reject" => {
+                assert_eq!(uid, COORDINATOR_UID);
+                assert!(take_systemd_read_listener(COORDINATOR_UID, 1000).is_err());
+            }
             other => panic!("unknown disposable proof mode: {other}"),
         }
     }
