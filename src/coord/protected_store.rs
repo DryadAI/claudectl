@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use std::ffi::{OsStr, OsString, c_int};
+use std::ffi::{CStr, CString, OsStr, OsString, c_int};
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -28,6 +28,115 @@ use super::{store, tasks::TaskState};
 /// operator-owned SQLite connection to the read projection.
 pub(crate) struct ProtectedReadStore {
     conn: Connection,
+}
+
+/// Exact approved host names, resolved by NSS at coordinator startup. Numeric
+/// IDs are never accepted from a graph, peer request or environment variable.
+/// This is source-only until a protected service is reviewed and installed.
+pub(crate) struct ProtectedHostIdentities {
+    pub(crate) coordinator_uid: u32,
+    pub(crate) operator_uid: u32,
+    pub(crate) operator_gid: u32,
+}
+
+impl ProtectedHostIdentities {
+    pub(crate) fn read_policy(&self) -> Result<ReadPeerPolicy, String> {
+        ReadPeerPolicy::new(self.operator_uid, self.operator_uid, self.coordinator_uid)
+    }
+}
+
+fn passwd_ids(name: &CStr) -> Result<(u32, u32), String> {
+    for capacity in [16_384, 65_536] {
+        let mut buffer = vec![0u8; capacity];
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: entry and buffer remain live through the NSS call and the
+        // subsequent name/UID/GID extraction; getpwnam_r is reentrant.
+        let status = unsafe {
+            libc::getpwnam_r(
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &raw mut result,
+            )
+        };
+        if status == libc::ERANGE {
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return Err("protected coordinator account lookup failed".into());
+        }
+        // SAFETY: NSS returned a non-null result backed by the still-live
+        // entry/buffer, including its NUL-terminated account name.
+        let entry = unsafe { entry.assume_init() };
+        if entry.pw_name.is_null() || unsafe { CStr::from_ptr(entry.pw_name) } != name {
+            return Err("protected coordinator account name is invalid".into());
+        }
+        return Ok((entry.pw_uid, entry.pw_gid));
+    }
+    Err("protected coordinator account lookup failed".into())
+}
+
+fn group_name(gid: u32) -> Result<String, String> {
+    for capacity in [16_384, 65_536] {
+        let mut buffer = vec![0u8; capacity];
+        let mut entry = std::mem::MaybeUninit::<libc::group>::uninit();
+        let mut result = std::ptr::null_mut();
+        // SAFETY: the output and backing buffer remain live until the group
+        // name is copied below; getgrgid_r is reentrant.
+        let status = unsafe {
+            libc::getgrgid_r(
+                gid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &raw mut result,
+            )
+        };
+        if status == libc::ERANGE {
+            continue;
+        }
+        if status != 0 || result.is_null() {
+            return Err("protected coordinator group lookup failed".into());
+        }
+        // SAFETY: NSS returned a non-null entry backed by the live buffer.
+        let entry = unsafe { entry.assume_init() };
+        if entry.gr_name.is_null() || entry.gr_gid != gid {
+            return Err("protected coordinator group is invalid".into());
+        }
+        return unsafe { CStr::from_ptr(entry.gr_name) }
+            .to_str()
+            .map(str::to_owned)
+            .map_err(|_| "protected coordinator group is invalid".into());
+    }
+    Err("protected coordinator group lookup failed".into())
+}
+
+pub(crate) fn resolve_protected_host_identities() -> Result<ProtectedHostIdentities, String> {
+    let coordinator = CString::new("druid-coordinator").expect("static account name");
+    let operator = CString::new("katalyst").expect("static account name");
+    let (coordinator_uid, coordinator_gid) = passwd_ids(&coordinator)?;
+    let (operator_uid, operator_gid) = passwd_ids(&operator)?;
+    if coordinator_uid == 0
+        || coordinator_gid == 0
+        || operator_uid == 0
+        || operator_gid == 0
+        || coordinator_uid == operator_uid
+        || coordinator_gid == operator_gid
+        || unsafe { libc::geteuid() } != coordinator_uid
+        || unsafe { libc::getegid() } != coordinator_gid
+        || unsafe { libc::getgroups(0, std::ptr::null_mut()) } != 0
+        || group_name(coordinator_gid)? != "druid-coordinator"
+        || group_name(operator_gid)? != "katalyst"
+    {
+        return Err("protected coordinator host identity is invalid".into());
+    }
+    Ok(ProtectedHostIdentities {
+        coordinator_uid,
+        operator_uid,
+        operator_gid,
+    })
 }
 
 /// Prepare one response from an already-connected peer and an already-opened
@@ -522,6 +631,7 @@ mod tests {
             }
             "operator" | "worker" => {
                 assert!(matches!(uid, 1000 | 1002));
+                assert!(resolve_protected_host_identities().is_err());
                 assert_eq!(
                     File::open(path).unwrap_err().kind(),
                     std::io::ErrorKind::PermissionDenied
@@ -543,6 +653,7 @@ mod tests {
             }
             "root" => {
                 assert_eq!(uid, 0);
+                assert!(resolve_protected_host_identities().is_err());
                 // Namespace root can bypass DAC, but the guarded opener must
                 // still refuse it. This is not host-root isolation.
                 assert!(File::open(path).is_ok());
@@ -561,15 +672,24 @@ mod tests {
             }
             "socket_server" => {
                 assert_eq!(uid, COORDINATOR_UID);
-                let listener = take_systemd_read_listener(COORDINATOR_UID, 1000).unwrap();
+                let identities = resolve_protected_host_identities().unwrap();
+                assert_eq!(identities.coordinator_uid, COORDINATOR_UID);
+                let listener =
+                    take_systemd_read_listener(identities.coordinator_uid, identities.operator_gid)
+                        .unwrap();
                 assert!(validate_inherited_read_listener(&listener, COORDINATOR_UID, 0).is_err());
                 assert!(
                     validate_inherited_read_listener(&listener, COORDINATOR_UID, COORDINATOR_UID)
                         .is_err()
                 );
-                validate_inherited_read_listener(&listener, COORDINATOR_UID, 1000).unwrap();
+                validate_inherited_read_listener(
+                    &listener,
+                    identities.coordinator_uid,
+                    identities.operator_gid,
+                )
+                .unwrap();
                 let store = open_read_only(path, COORDINATOR_UID).unwrap();
-                let policy = ReadPeerPolicy::new(1000, 1000, COORDINATOR_UID).unwrap();
+                let policy = identities.read_policy().unwrap();
                 let outcomes =
                     serve_staged_read_batch(&listener, &policy, &store, 2, Duration::from_secs(2))
                         .unwrap();
@@ -582,7 +702,19 @@ mod tests {
             }
             "socket_activation_reject" => {
                 assert_eq!(uid, COORDINATOR_UID);
-                assert!(take_systemd_read_listener(COORDINATOR_UID, 1000).is_err());
+                let identities = resolve_protected_host_identities().unwrap();
+                assert!(
+                    take_systemd_read_listener(identities.coordinator_uid, identities.operator_gid)
+                        .is_err()
+                );
+            }
+            "identity_lookup" => {
+                assert_eq!(uid, COORDINATOR_UID);
+                let identities = resolve_protected_host_identities().unwrap();
+                assert_eq!(identities.coordinator_uid, COORDINATOR_UID);
+                assert_eq!(identities.operator_uid, 1000);
+                assert_eq!(identities.operator_gid, 1000);
+                assert!(identities.read_policy().is_ok());
             }
             other => panic!("unknown disposable proof mode: {other}"),
         }

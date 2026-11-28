@@ -40,6 +40,15 @@ request only the two named status projections through the future service.
 This proposal does not grant submission, approval, cancellation, claim,
 launch, SQL, path, shell or generic graph mutation authority.
 
+Source-only NSS lookup now resolves the exact approved `druid-coordinator`
+and `katalyst` account names and primary groups at process startup. It
+rejects root, identity reuse, mismatched effective UID/GID, supplementary
+groups and unexpected primary group names before constructing the staged
+operator read policy. The disposable namespace proof uses synthetic
+passwd/group fixtures; it does **not** prove that the actual Precision
+accounts exist, that the operator group has no other primary-group users,
+or that system account membership cannot change between lookup and use.
+
 ## Decision and proof gates
 
 1. Owner approved the proposed account, root-owned parent and operator-only

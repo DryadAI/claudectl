@@ -1,0 +1,4 @@
+root:x:0:
+katalyst:x:1000:
+druid-coordinator:x:1001:
+druid-worker:x:1002:
