@@ -16,6 +16,14 @@ inert dispatcher. Tests use only an in-process Unix socket pair and synthetic
 SQLite layout. A second request on the same connection is never executed;
 clients must not pipeline requests (unread extra input can reset the socket).
 
+The staged `serve_staged_read_batch` helper takes an inherited listener and
+handles at most eight connections serially, with a bounded poll before each
+accept. It returns each connection result for a future service to classify.
+Source tests cover denial followed by a successful read, an additional queued
+peer beyond the batch cap, and invalid bounds. The disposable namespace probe
+also uses this helper with synthetic operator/root peers. This is not a
+running service or scheduler relocation.
+
 The proposed opener requires the process effective UID to equal a non-root,
 dedicated coordinator UID. The DB path must be absolute and end in
 `coord/coord.db`. From `/`, it opens every ancestor with `openat(O_NOFOLLOW)`;
@@ -30,13 +38,13 @@ host path.
 The `ProtectedReadStore` connection is private. Its only current projections
 select task state/graph-run ID or graph state/snapshot digest. They do not
 select prompts, policies, worktree paths or evidence payloads. A request ID
-is still just a lookup key. The module has no listener or production caller;
+is still just a lookup key. The module creates no listener or production caller;
 the staged protocol dispatcher remains inert.
 
 The task projection rejects malformed or oversized graph-run IDs. Responses
 have an explicit two-byte length prefix and 512-byte JSON limit. The staged
 one-request helper writes only after peer and operation authorization, but
-only to a socket pair supplied by its caller; no listener, UID or host service
+only to a socket supplied by its caller; no host listener, UID or service
 is configured.
 
 This is not a complete race-free host guarantee: a process sharing the

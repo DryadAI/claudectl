@@ -67,8 +67,10 @@ launch, SQL, path, shell or generic graph mutation authority.
    the path itself. Do not grant the coordinator service that operator group.
    The source-only one-request helper authenticates kernel peers, applies
    operation-specific policy, sets two-second read/write timeouts and closes
-   an accepted connection after one request. A real accept loop still needs
-   bounded concurrency, crash/restart and denial-side-effect tests. Candidate
+   an accepted connection after one request. A source-only inherited-listener
+   batch now accepts at most eight serial connections with bounded polling;
+   complete service lifecycle, crash/restart and denial-side-effect tests
+   still need proof. Candidate
    service controls are `User=druid-coordinator`, `Group=druid-coordinator`,
    no supplementary groups, `NoNewPrivileges=yes`, `ProtectSystem=strict`,
    `ReadWritePaths=/var/lib/druid-coordinator/coord`, `ProtectHome=yes`,

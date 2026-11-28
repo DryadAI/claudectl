@@ -81,23 +81,33 @@ def request_as(uid: int, expected: bytes) -> None:
                 result = b"dac_denied"
             else:
                 request = b'{"version":1,"operation":"task_state","id":"task_missing"}'
-                peer.sendall(len(request).to_bytes(2, "big") + request)
                 try:
-                    header = peer.recv(2)
-                    if header:
-                        length = int.from_bytes(header, "big")
-                        body = bytearray()
-                        while len(body) < length:
-                            chunk = peer.recv(length - len(body))
-                            assert chunk, "truncated response"
-                            body.extend(chunk)
-                        assert json.loads(body)["kind"] == "not_found"
-                        result = b"not_found"
-                    else:
-                        result = b"policy_denied"
-                except ConnectionResetError:
-                    # Rejection happens before request bytes are consumed.
+                    peer.sendall(len(request).to_bytes(2, "big") + request)
+                except (BrokenPipeError, ConnectionResetError):
+                    # Root is rejected before the server reads request bytes;
+                    # a serial accept loop can close before sendall completes.
+                    if uid != 0:
+                        raise
                     result = b"policy_denied"
+                else:
+                    try:
+                        header = peer.recv(2)
+                        if header:
+                            length = int.from_bytes(header, "big")
+                            body = bytearray()
+                            while len(body) < length:
+                                chunk = peer.recv(length - len(body))
+                                assert chunk, "truncated response"
+                                body.extend(chunk)
+                            assert json.loads(body)["kind"] == "not_found"
+                            result = b"not_found"
+                        else:
+                            result = b"policy_denied"
+                    except ConnectionResetError:
+                        # Rejection happens before request bytes are consumed.
+                        if uid != 0:
+                            raise
+                        result = b"policy_denied"
             os.write(write_fd, result)
         except BaseException:
             os._exit(1)

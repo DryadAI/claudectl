@@ -12,7 +12,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
 use std::time::Duration;
 
@@ -60,6 +60,45 @@ pub(crate) fn serve_one_staged_read(
     stream
         .write_all(&frame)
         .map_err(|_| "coordinator response write failed".into())
+}
+
+/// Drain at most eight connections from an inherited listener, serially.
+/// This does not bind a path, spawn a worker, start a scheduler or select host
+/// policy. The caller owns the listener and must decide what to do with each
+/// per-connection failure before using this in a protected service.
+pub(crate) fn serve_staged_read_batch(
+    listener: &UnixListener,
+    policy: &ReadPeerPolicy,
+    store: &ProtectedReadStore,
+    limit: usize,
+    accept_wait: Duration,
+) -> Result<Vec<Result<(), String>>, String> {
+    if !(1..=8).contains(&limit) || accept_wait.is_zero() || accept_wait > Duration::from_secs(2) {
+        return Err("coordinator accept bounds are invalid".into());
+    }
+    let timeout_ms = i32::try_from(accept_wait.as_millis())
+        .map_err(|_| "coordinator accept bounds are invalid")?
+        .max(1);
+    let mut outcomes = Vec::with_capacity(limit);
+    for _ in 0..limit {
+        let mut descriptor = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: descriptor points to a live listener FD and poll writes
+        // only the single pollfd's revents field.
+        let ready = unsafe { libc::poll(&raw mut descriptor, 1, timeout_ms) };
+        if ready == 0 {
+            break;
+        }
+        if ready < 0 || descriptor.revents & libc::POLLIN == 0 {
+            return Err("coordinator listener is unavailable".into());
+        }
+        let (stream, _) = listener.accept().map_err(|_| "coordinator accept failed")?;
+        outcomes.push(serve_one_staged_read(stream, policy, store));
+    }
+    Ok(outcomes)
 }
 
 fn valid_graph_state(state: &str) -> bool {
@@ -306,7 +345,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::fd::RawFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::os::unix::net::UnixListener;
 
     /// Invoked only by scripts/verify_druid_protected_namespace.sh inside an
     /// isolated user/mount/network namespace and disposable chroot. The
@@ -395,11 +433,13 @@ mod tests {
                 let listener = unsafe { UnixListener::from_raw_fd(fd) };
                 let store = open_read_only(path, COORDINATOR_UID).unwrap();
                 let policy = ReadPeerPolicy::new(1000, 1000, COORDINATOR_UID).unwrap();
-                let (operator, _) = listener.accept().unwrap();
-                serve_one_staged_read(operator, &policy, &store).unwrap();
-                let (root, _) = listener.accept().unwrap();
+                let outcomes =
+                    serve_staged_read_batch(&listener, &policy, &store, 2, Duration::from_secs(2))
+                        .unwrap();
+                assert_eq!(outcomes.len(), 2);
+                assert!(outcomes[0].is_ok());
                 assert_eq!(
-                    serve_one_staged_read(root, &policy, &store).unwrap_err(),
+                    outcomes[1].as_ref().unwrap_err(),
                     "coordinator peer is not authorized"
                 );
             }
@@ -485,6 +525,105 @@ mod tests {
         let mut response = Vec::new();
         client.read_to_end(&mut response).unwrap();
         assert!(response.is_empty());
+    }
+
+    #[test]
+    fn inherited_listener_batch_is_bounded_and_continues_after_denial() {
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return;
+        }
+        let (dir, root, _) = fixture();
+        let path = dir.path().join("protected/coord/coord.db");
+        let store = open_checked(
+            &path,
+            &root,
+            Path::new("protected/coord/coord.db"),
+            uid,
+            uid,
+        )
+        .unwrap();
+        let policy = ReadPeerPolicy::new(uid, uid, uid + 1).unwrap();
+        let listener = UnixListener::bind(dir.path().join("read.sock")).unwrap();
+        let mut denied = UnixStream::connect(dir.path().join("read.sock")).unwrap();
+        denied.write_all(&[0, 0]).unwrap();
+        let mut accepted = UnixStream::connect(dir.path().join("read.sock")).unwrap();
+        accepted
+            .write_all(&framed_request("task_state", "task_123"))
+            .unwrap();
+        let mut queued = UnixStream::connect(dir.path().join("read.sock")).unwrap();
+        queued
+            .write_all(&framed_request("graph_state", "graph_123"))
+            .unwrap();
+        let outcomes =
+            serve_staged_read_batch(&listener, &policy, &store, 2, Duration::from_millis(20))
+                .unwrap();
+        assert_eq!(outcomes.len(), 2);
+        assert_eq!(
+            outcomes[0].as_ref().unwrap_err(),
+            "coordinator request size is invalid"
+        );
+        assert!(outcomes[1].is_ok());
+        let mut denied_response = Vec::new();
+        denied.read_to_end(&mut denied_response).unwrap();
+        assert!(denied_response.is_empty());
+        let mut response = Vec::new();
+        accepted.read_to_end(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response[2..]).unwrap()["kind"],
+            "task_state"
+        );
+        // The third peer remains queued until a separate bounded batch.
+        let next =
+            serve_staged_read_batch(&listener, &policy, &store, 1, Duration::from_millis(20))
+                .unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(next[0].is_ok());
+        let mut queued_response = Vec::new();
+        queued.read_to_end(&mut queued_response).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&queued_response[2..]).unwrap()["kind"],
+            "graph_state"
+        );
+    }
+
+    #[test]
+    fn inherited_listener_rejects_unbounded_or_empty_batches() {
+        let uid = unsafe { libc::geteuid() };
+        let (dir, root, _) = fixture();
+        let path = dir.path().join("protected/coord/coord.db");
+        let store = open_checked(
+            &path,
+            &root,
+            Path::new("protected/coord/coord.db"),
+            uid,
+            uid,
+        )
+        .unwrap();
+        let policy = ReadPeerPolicy::new(uid.max(1), uid.max(1), uid.max(1) + 1).unwrap();
+        let listener = UnixListener::bind(dir.path().join("read.sock")).unwrap();
+        for limit in [0, 9] {
+            assert_eq!(
+                serve_staged_read_batch(
+                    &listener,
+                    &policy,
+                    &store,
+                    limit,
+                    Duration::from_millis(1)
+                )
+                .unwrap_err(),
+                "coordinator accept bounds are invalid"
+            );
+        }
+        assert_eq!(
+            serve_staged_read_batch(&listener, &policy, &store, 1, Duration::ZERO).unwrap_err(),
+            "coordinator accept bounds are invalid"
+        );
+        assert!(
+            serve_staged_read_batch(&listener, &policy, &store, 1, Duration::from_millis(1),)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

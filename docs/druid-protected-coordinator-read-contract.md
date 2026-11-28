@@ -1,6 +1,6 @@
 # Proposed protected coordinator read contract
 
-Status: **source-only protocol; no socket, service, CLI client or running
+Status: **source-only protocol; no host socket, service, CLI client or running
 endpoint**. This is the first narrow slice of the whole-ledger cutover
 outlined in `druid-protected-coordinator-cutover.md`, not an activation step.
 
@@ -12,7 +12,7 @@ configuration, not graph JSON, an environment variable, or operator-controlled
 files. Root and the coordinator UID cannot be read peers. After parsing, it
 checks that the same kernel peer is allowed for the named operation. It sets a
 two-second read timeout and rejects unknown fields, versions, operations and
-malformed IDs. Example request (illustrative only; no socket exists):
+malformed IDs. Example request (illustrative only; no host endpoint exists):
 
 ```json
 {"version":1,"operation":"task_state","id":"task_123_456"}
@@ -29,6 +29,11 @@ JSON bodies over 512 bytes. A staged one-request handler in
 `protected_store` can write one such frame to a caller-supplied, already
 connected Unix stream, then close it. It does not create a listener or make
 the inert production dispatcher active. Pipelined requests are unsupported.
+An additional source-only batch helper accepts an already-inherited listener,
+polls for at most two seconds per accept, and serially handles at most eight
+one-request connections per call. Per-connection failures are returned to the
+caller. It does not bind a path, install a unit, relocate the scheduler or
+choose a host policy. A complete service lifecycle remains unimplemented.
 
 `druid-protected-coordinator-store.md` describes a later source-only guarded
 opener and projection implementation. It does not make this wire dispatcher
