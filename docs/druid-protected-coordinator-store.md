@@ -10,7 +10,7 @@ operation-authorized request parser, the narrow store projection and the bounded
 response encoder for **one already-connected Unix stream and one already-opened
 store**. It returns bytes to its caller. The staged `serve_one_staged_read`
 helper owns one already-accepted connection, writes one bounded response with
-a two-second write timeout and closes it on success or denial. Neither helper
+an absolute two-second response deadline and closes it on success or denial. Neither helper
 binds or listens, chooses a host path, constructs host policy or changes the
 inert dispatcher. Tests use only an in-process Unix socket pair and synthetic
 SQLite layout. A second request on the same connection is never executed;
@@ -23,6 +23,19 @@ Source tests cover denial followed by a successful read, an additional queued
 peer beyond the batch cap, and invalid bounds. The disposable namespace probe
 also uses this helper with synthetic operator/root peers. This is not a
 running service or scheduler relocation.
+
+The source-only `ProtectedReadPlane::spawn` now owns a single bounded read
+transport thread in the *future sole coordinator process*. It does not schedule
+tasks or launch workers. It handles one peer per pass so a slow peer can stall
+status reads for at most the absolute request/response deadlines but cannot
+stall the existing supervisor tick. The entire request frame shares one
+two-second deadline, so a byte-at-a-time peer cannot renew the timeout. Its lifecycle
+guard joins on shutdown/drop, and `check_health` reports an unexpected exit or
+thread failure to a future coordinator caller. That caller must treat failure
+as a coordinator fault, not silently keep running without a read plane. The
+disposable namespace probe exercises this thread through inherited fd3 and
+explicit shutdown. No real service starts it yet; there is no production
+health monitor, scheduler relocation, or write-client cutover.
 
 `validate_inherited_read_listener` now guards the proposed systemd-inherited
 read socket before a future service uses it. It requires the dedicated

@@ -165,6 +165,7 @@ def integrated_read_probe(binary: str) -> None:
                 },
                 pass_fds=(listener.fileno(),),
                 preexec_fn=lambda: inherit_as_fd3(listener.fileno()),
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
@@ -180,7 +181,7 @@ def integrated_read_probe(binary: str) -> None:
             request_as(WORKER_UID, b"dac_denied")
             request_as(COORDINATOR_UID, b"dac_denied")
             request_as(0, b"policy_denied")
-            output, errors = server.communicate(timeout=10)
+            output, errors = server.communicate(input=b"s", timeout=10)
             assert server.returncode == 0, (output.decode(), errors.decode())
         finally:
             if server.poll() is None:

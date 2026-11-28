@@ -10,7 +10,7 @@
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,20 +145,18 @@ pub(crate) fn read_request(
     if !policy.recognized(uid) {
         return Err("coordinator peer is not authorized".into());
     }
-    stream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| "coordinator read timeout unavailable")?;
+    // One wall-clock deadline covers the entire frame. A per-recv socket
+    // timeout alone lets a trickling peer monopolize the read plane forever.
+    let deadline = Instant::now() + Duration::from_secs(2);
     let mut header = [0u8; 2];
-    stream
-        .read_exact(&mut header)
+    read_exact_until(stream, &mut header, deadline)
         .map_err(|_| "coordinator request header is incomplete")?;
     let length = usize::from(u16::from_be_bytes(header));
     if length == 0 || length > MAX_REQUEST_BYTES {
         return Err("coordinator request size is invalid".into());
     }
     let mut frame = vec![0u8; length];
-    stream
-        .read_exact(&mut frame)
+    read_exact_until(stream, &mut frame, deadline)
         .map_err(|_| "coordinator request body is incomplete")?;
     let request: ReadRequest =
         serde_json::from_slice(&frame).map_err(|_| "invalid coordinator read request")?;
@@ -167,6 +165,29 @@ pub(crate) fn read_request(
         return Err("coordinator peer is not authorized for operation".into());
     }
     Ok(request)
+}
+
+fn read_exact_until(
+    stream: &mut UnixStream,
+    mut buffer: &mut [u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !buffer.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("coordinator request deadline exceeded".into());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| "coordinator read timeout unavailable")?;
+        match stream.read(buffer) {
+            Ok(0) => return Err("coordinator request ended early".into()),
+            Ok(count) => buffer = &mut buffer[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("coordinator request deadline exceeded".into()),
+        }
+    }
+    Ok(())
 }
 
 /// Explicitly closed until protected storage, client authorization, and
@@ -213,6 +234,21 @@ mod tests {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         client.write_all(bytes).unwrap();
         read_request(&mut server, policy)
+    }
+
+    #[test]
+    fn one_deadline_covers_both_header_and_body_reads() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(&[0, 1]).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(25);
+        let mut header = [0u8; 2];
+        read_exact_until(&mut server, &mut header, deadline).unwrap();
+        assert_eq!(header, [0, 1]);
+        let mut body = [0u8; 1];
+        assert_eq!(
+            read_exact_until(&mut server, &mut body, deadline).unwrap_err(),
+            "coordinator request deadline exceeded"
+        );
     }
 
     #[test]

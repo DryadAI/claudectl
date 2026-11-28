@@ -14,7 +14,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path};
-use std::time::Duration;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
@@ -53,6 +58,77 @@ impl ProtectedReadPlane {
             limit,
             accept_wait,
         )
+    }
+
+    /// Keep read traffic off the existing supervisor tick. This starts only a
+    /// read transport thread inside the future coordinator process, never a
+    /// second scheduler or worker. The caller must monitor `check_health` and
+    /// stop the coordinator if the read plane exits unexpectedly.
+    pub(crate) fn spawn(self) -> Result<ProtectedReadRunner, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("druid-protected-read".into())
+            .spawn(move || self.run_until(&signal))
+            .map_err(|_| "coordinator read thread could not start")?;
+        Ok(ProtectedReadRunner {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn run_until(&self, stop: &AtomicBool) -> Result<(), String> {
+        while !stop.load(Ordering::Acquire) {
+            // One request per pass. A slow authorized peer can delay *reads*
+            // for at most the request/response timeouts, but not the sole
+            // supervisor scheduler, which remains on its own thread.
+            for outcome in self.serve_batch(1, Duration::from_millis(100))? {
+                // A denied/bad peer is isolated to its connection. The
+                // listener/accept failure above is fatal to this read plane.
+                let _ = outcome;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Owned lifecycle guard. Dropping it requests shutdown and joins; callers
+/// cannot silently detach the read thread. No production caller exists yet.
+pub(crate) struct ProtectedReadRunner {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Result<(), String>>>,
+}
+
+impl ProtectedReadRunner {
+    pub(crate) fn check_health(&mut self) -> Result<(), String> {
+        if self.handle.as_ref().is_some_and(JoinHandle::is_finished) {
+            return self
+                .join()
+                .and(Err("coordinator read plane stopped unexpectedly".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Release);
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<(), String> {
+        self.handle
+            .take()
+            .ok_or("coordinator read thread is unavailable")?
+            .join()
+            .map_err(|_| "coordinator read thread panicked")?
+    }
+}
+
+impl Drop for ProtectedReadRunner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -205,12 +281,30 @@ pub(crate) fn serve_one_staged_read(
     store: &ProtectedReadStore,
 ) -> Result<(), String> {
     let frame = prepare_staged_response(&mut stream, policy, store)?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|_| "coordinator write timeout unavailable")?;
-    stream
-        .write_all(&frame)
-        .map_err(|_| "coordinator response write failed".into())
+    write_frame_until(&mut stream, &frame, Instant::now() + Duration::from_secs(2))
+}
+
+fn write_frame_until(
+    stream: &mut UnixStream,
+    mut frame: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !frame.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("coordinator response deadline exceeded".into());
+        }
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|_| "coordinator write timeout unavailable")?;
+        match stream.write(frame) {
+            Ok(0) => return Err("coordinator response write failed".into()),
+            Ok(count) => frame = &frame[count..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("coordinator response write failed".into()),
+        }
+    }
+    Ok(())
 }
 
 /// Drain at most eight connections from an inherited listener, serially.
@@ -741,13 +835,12 @@ mod tests {
                     identities.operator_gid,
                 )
                 .unwrap();
-                let outcomes = plane.serve_batch(2, Duration::from_secs(2)).unwrap();
-                assert_eq!(outcomes.len(), 2);
-                assert!(outcomes[0].is_ok());
-                assert_eq!(
-                    outcomes[1].as_ref().unwrap_err(),
-                    "coordinator peer is not authorized"
-                );
+                let mut runner = plane.spawn().unwrap();
+                let mut stop = [0u8; 1];
+                std::io::stdin().read_exact(&mut stop).unwrap();
+                assert_eq!(stop, [b's']);
+                runner.check_health().unwrap();
+                runner.shutdown().unwrap();
             }
             "socket_activation_reject" => {
                 assert_eq!(uid, COORDINATOR_UID);
@@ -930,6 +1023,74 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&queued_response[2..]).unwrap()["kind"],
             "graph_state"
+        );
+    }
+
+    #[test]
+    fn read_thread_serves_status_and_shuts_down_without_a_scheduler() {
+        let uid = unsafe { libc::geteuid() };
+        if uid == 0 {
+            return;
+        }
+        let (dir, root, _) = fixture();
+        let path = dir.path().join("protected/coord/coord.db");
+        let store = open_checked(
+            &path,
+            &root,
+            Path::new("protected/coord/coord.db"),
+            uid,
+            uid,
+        )
+        .unwrap();
+        let socket = dir.path().join("read.sock");
+        let plane = ProtectedReadPlane {
+            listener: UnixListener::bind(&socket).unwrap(),
+            policy: ReadPeerPolicy::new(uid, uid, uid + 1).unwrap(),
+            store,
+        };
+        let mut runner = plane.spawn().unwrap();
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client
+            .write_all(&framed_request("task_state", "task_123"))
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response[2..]).unwrap()["kind"],
+            "task_state"
+        );
+        runner.check_health().unwrap();
+        runner.shutdown().unwrap();
+    }
+
+    #[test]
+    fn read_thread_exit_is_reported_and_drop_joins() {
+        let mut runner = ProtectedReadRunner {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: Some(thread::spawn(|| Ok(()))),
+        };
+        while !runner.handle.as_ref().unwrap().is_finished() {
+            thread::yield_now();
+        }
+        assert_eq!(
+            runner.check_health().unwrap_err(),
+            "coordinator read plane stopped unexpectedly"
+        );
+        let runner = ProtectedReadRunner {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: Some(thread::spawn(|| Err("listener failed".into()))),
+        };
+        assert_eq!(runner.shutdown().unwrap_err(), "listener failed");
+    }
+
+    #[test]
+    fn response_deadline_is_absolute() {
+        let (mut server, _) = UnixStream::pair().unwrap();
+        assert_eq!(
+            write_frame_until(&mut server, b"x", Instant::now() - Duration::from_millis(1))
+                .unwrap_err(),
+            "coordinator response deadline exceeded"
         );
     }
 
