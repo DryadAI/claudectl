@@ -48,6 +48,12 @@ operator read policy. The disposable namespace proof uses synthetic
 passwd/group fixtures; it does **not** prove that the actual Precision
 accounts exist, that the operator group has no other primary-group users,
 or that system account membership cannot change between lookup and use.
+The source-only read-plane bootstrap now combines that lookup with the
+hard-pinned protected DB opener and inherited fd3 guard. It rejects a
+schema-v8 ledger before taking the socket, then uses one resolved policy
+for the bounded status projection. It is a component intended for the
+future *single* coordinator process, not a separate read daemon or
+scheduler; there is still no service entrypoint or installation.
 
 ## Decision and proof gates
 

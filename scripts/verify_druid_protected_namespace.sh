@@ -155,6 +155,7 @@ chroot --groups= --userspec=1001:1001 "$root" /usr/bin/sqlite3 \
   -batch /var/lib/druid-coordinator/coord/coord.db \
   'PRAGMA journal_mode=DELETE; PRAGMA user_version=8;' >/dev/null
 run_case reject_schema 1001 "reject schema version 8"
+run_case plane_reject_schema 1001 "reject read-plane startup on schema version 8"
 chroot --groups= --userspec=1001:1001 "$root" /usr/bin/sqlite3 \
   -batch /var/lib/druid-coordinator/coord/coord.db \
   'PRAGMA user_version=9;'

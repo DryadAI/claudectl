@@ -30,6 +30,32 @@ pub(crate) struct ProtectedReadStore {
     conn: Connection,
 }
 
+const PROTECTED_LEDGER_PATH: &str = "/var/lib/druid-coordinator/coord/coord.db";
+
+/// Read component for the future *single* protected coordinator process.
+/// There is deliberately no standalone service entrypoint or scheduler.
+pub(crate) struct ProtectedReadPlane {
+    listener: UnixListener,
+    policy: ReadPeerPolicy,
+    store: ProtectedReadStore,
+}
+
+impl ProtectedReadPlane {
+    pub(crate) fn serve_batch(
+        &self,
+        limit: usize,
+        accept_wait: Duration,
+    ) -> Result<Vec<Result<(), String>>, String> {
+        serve_staged_read_batch(
+            &self.listener,
+            &self.policy,
+            &self.store,
+            limit,
+            accept_wait,
+        )
+    }
+}
+
 /// Exact approved host names, resolved by NSS at coordinator startup. Numeric
 /// IDs are never accepted from a graph, peer request or environment variable.
 /// This is source-only until a protected service is reviewed and installed.
@@ -136,6 +162,22 @@ pub(crate) fn resolve_protected_host_identities() -> Result<ProtectedHostIdentit
         coordinator_uid,
         operator_uid,
         operator_gid,
+    })
+}
+
+/// Fail-closed source-only startup component. Validate account, peer policy
+/// and the exact pre-existing protected ledger before taking fd3. A future
+/// coordinator must own this component alongside the existing supervisor;
+/// callers cannot supply a DB path, socket path or peer identity.
+pub(crate) fn prepare_protected_read_plane() -> Result<ProtectedReadPlane, String> {
+    let identities = resolve_protected_host_identities()?;
+    let policy = identities.read_policy()?;
+    let store = open_read_only(Path::new(PROTECTED_LEDGER_PATH), identities.coordinator_uid)?;
+    let listener = take_systemd_read_listener(identities.coordinator_uid, identities.operator_gid)?;
+    Ok(ProtectedReadPlane {
+        listener,
+        policy,
+        store,
     })
 }
 
@@ -670,29 +712,36 @@ mod tests {
                     Some("protected coordinator schema version is not exact")
                 );
             }
+            "plane_reject_schema" => {
+                assert_eq!(uid, COORDINATOR_UID);
+                assert_eq!(
+                    prepare_protected_read_plane().err().as_deref(),
+                    Some("protected coordinator schema version is not exact")
+                );
+            }
             "socket_server" => {
                 assert_eq!(uid, COORDINATOR_UID);
                 let identities = resolve_protected_host_identities().unwrap();
                 assert_eq!(identities.coordinator_uid, COORDINATOR_UID);
-                let listener =
-                    take_systemd_read_listener(identities.coordinator_uid, identities.operator_gid)
-                        .unwrap();
-                assert!(validate_inherited_read_listener(&listener, COORDINATOR_UID, 0).is_err());
+                let plane = prepare_protected_read_plane().unwrap();
                 assert!(
-                    validate_inherited_read_listener(&listener, COORDINATOR_UID, COORDINATOR_UID)
-                        .is_err()
+                    validate_inherited_read_listener(&plane.listener, COORDINATOR_UID, 0).is_err()
+                );
+                assert!(
+                    validate_inherited_read_listener(
+                        &plane.listener,
+                        COORDINATOR_UID,
+                        COORDINATOR_UID
+                    )
+                    .is_err()
                 );
                 validate_inherited_read_listener(
-                    &listener,
+                    &plane.listener,
                     identities.coordinator_uid,
                     identities.operator_gid,
                 )
                 .unwrap();
-                let store = open_read_only(path, COORDINATOR_UID).unwrap();
-                let policy = identities.read_policy().unwrap();
-                let outcomes =
-                    serve_staged_read_batch(&listener, &policy, &store, 2, Duration::from_secs(2))
-                        .unwrap();
+                let outcomes = plane.serve_batch(2, Duration::from_secs(2)).unwrap();
                 assert_eq!(outcomes.len(), 2);
                 assert!(outcomes[0].is_ok());
                 assert_eq!(
